@@ -18,6 +18,7 @@ from agent.prompt_builder import (
     build_skills_system_prompt,
     build_nous_subscription_prompt,
     build_context_files_prompt,
+    clear_skills_system_prompt_cache,
     CONTEXT_FILE_MAX_CHARS,
     DEFAULT_AGENT_IDENTITY,
     TOOL_USE_ENFORCEMENT_GUIDANCE,
@@ -1194,6 +1195,40 @@ class TestBuildSkillsSystemPromptConditional:
         )
         assert "nested-null" in result
 
+    def test_editable_skills_template_change_invalidates_cache(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        prompt_dir = tmp_path / "prompts" / "task"
+        prompt_dir.mkdir(parents=True)
+        template = prompt_dir / "skills-index.md"
+        template.write_text("First shelf:\n{{available_skills}}", encoding="utf-8")
+
+        skill_dir = tmp_path / "skills" / "general" / "cache-skill"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            "---\nname: cache-skill\ndescription: Cache-sensitive skill.\n---\nBody",
+            encoding="utf-8",
+        )
+        clear_skills_system_prompt_cache(clear_snapshot=True)
+
+        first = build_skills_system_prompt(
+            available_tools=set(),
+            available_toolsets=set(),
+        )
+        assert "First shelf:" in first
+        assert "cache-skill: Cache-sensitive skill." in first
+
+        template.write_text(
+            "Second shelf after edit:\n{{available_skills}}",
+            encoding="utf-8",
+        )
+        second = build_skills_system_prompt(
+            available_tools=set(),
+            available_toolsets=set(),
+        )
+
+        assert "Second shelf after edit:" in second
+        assert "First shelf:" not in second
+
 
 # =========================================================================
 # Tool-use enforcement guidance
@@ -1268,5 +1303,3 @@ class TestOpenAIModelExecutionGuidance:
 # =========================================================================
 # Budget warning history stripping
 # =========================================================================
-
-

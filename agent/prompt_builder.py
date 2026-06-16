@@ -439,6 +439,53 @@ COMPUTER_USE_GUIDANCE = (
     "force empty trash). You'll see an error if you try.\n"
 )
 
+SKILLS_INDEX_PROMPT_TEMPLATE = (
+    "## Skills (mandatory)\n"
+    "Before replying, scan the skills below. If a skill matches or is even partially relevant "
+    "to your task, you MUST load it with skill_view(name) and follow its instructions. "
+    "Err on the side of loading — it is always better to have context you don't need "
+    "than to miss critical steps, pitfalls, or established workflows. "
+    "Skills contain specialized knowledge — API endpoints, tool-specific commands, "
+    "and proven workflows that outperform general-purpose approaches. Load the skill "
+    "even if you think you could handle the task with basic tools like web_search or terminal. "
+    "Skills also encode the user's preferred approach, conventions, and quality standards "
+    "for tasks like code review, planning, and testing — load them even for tasks you "
+    "already know how to do, because the skill defines how it should be done here.\n"
+    "Whenever the user asks you to configure, set up, install, enable, disable, modify, "
+    "or troubleshoot Hermes Agent itself — its CLI, config, models, providers, tools, "
+    "skills, voice, gateway, plugins, or any feature — load the `hermes-agent` skill "
+    "first. It has the actual commands (e.g. `hermes config set …`, `hermes tools`, "
+    "`hermes setup`) so you don't have to guess or invent workarounds.\n"
+    "If a skill has issues, fix it with skill_manage(action='patch').\n"
+    "After difficult/iterative tasks, offer to save as a skill. "
+    "If a skill you loaded was missing steps, had wrong commands, or needed "
+    "pitfalls you discovered, update it before finishing.\n"
+    "\n"
+    "<available_skills>\n"
+    "{{available_skills}}\n"
+    "</available_skills>\n"
+    "\n"
+    "Only proceed without loading a skill if genuinely none are relevant to the task."
+)
+
+NOUS_SUBSCRIPTION_PROMPT_TEMPLATE = (
+    "# Nous Subscription\n"
+    "Nous subscription includes managed web tools (Firecrawl), image generation (FAL), "
+    "OpenAI TTS, and browser automation (Browser Use) by default. Modal execution is "
+    "optional.\n"
+    "Current capability status:\n"
+    "{{capability_status}}\n"
+    "When a Nous-managed feature is active, do not ask the user for Firecrawl, FAL, "
+    "OpenAI TTS, or Browser-Use API keys.\n"
+    "If the user is not subscribed and asks for a capability that Nous subscription "
+    "would unlock or simplify, suggest Nous subscription as one option alongside "
+    "direct setup or local alternatives.\n"
+    "Do not mention subscription unless the user asks about it or it directly solves "
+    "the current missing capability.\n"
+    "Useful commands: hermes setup, hermes setup tools, hermes setup terminal, "
+    "hermes status."
+)
+
 # Model name substrings that should use the 'developer' role instead of
 # 'system' for the system prompt.  OpenAI's newer models (GPT-5, Codex)
 # give stronger instruction-following weight to the 'developer' role.
@@ -1084,6 +1131,11 @@ def build_skills_system_prompt(
         or ""
     )
     disabled = get_disabled_skill_names()
+    from agent.editable_task_prompts import editable_task_prompt_cache_signature
+    skills_index_template_sig = editable_task_prompt_cache_signature(
+        "skills-index.md",
+        SKILLS_INDEX_PROMPT_TEMPLATE,
+    )
     cache_key = (
         str(skills_dir.resolve()),
         tuple(str(d) for d in external_dirs),
@@ -1091,6 +1143,7 @@ def build_skills_system_prompt(
         tuple(sorted(str(ts) for ts in (available_toolsets or set()))),
         _platform_hint,
         tuple(sorted(disabled)),
+        skills_index_template_sig,
     )
     with _SKILLS_PROMPT_CACHE_LOCK:
         cached = _SKILLS_PROMPT_CACHE.get(cache_key)
@@ -1245,33 +1298,12 @@ def build_skills_system_prompt(
                 else:
                     index_lines.append(f"    - {name}")
 
-        result = (
-            "## Skills (mandatory)\n"
-            "Before replying, scan the skills below. If a skill matches or is even partially relevant "
-            "to your task, you MUST load it with skill_view(name) and follow its instructions. "
-            "Err on the side of loading — it is always better to have context you don't need "
-            "than to miss critical steps, pitfalls, or established workflows. "
-            "Skills contain specialized knowledge — API endpoints, tool-specific commands, "
-            "and proven workflows that outperform general-purpose approaches. Load the skill "
-            "even if you think you could handle the task with basic tools like web_search or terminal. "
-            "Skills also encode the user's preferred approach, conventions, and quality standards "
-            "for tasks like code review, planning, and testing — load them even for tasks you "
-            "already know how to do, because the skill defines how it should be done here.\n"
-            "Whenever the user asks you to configure, set up, install, enable, disable, modify, "
-            "or troubleshoot Hermes Agent itself — its CLI, config, models, providers, tools, "
-            "skills, voice, gateway, plugins, or any feature — load the `hermes-agent` skill "
-            "first. It has the actual commands (e.g. `hermes config set …`, `hermes tools`, "
-            "`hermes setup`) so you don't have to guess or invent workarounds.\n"
-            "If a skill has issues, fix it with skill_manage(action='patch').\n"
-            "After difficult/iterative tasks, offer to save as a skill. "
-            "If a skill you loaded was missing steps, had wrong commands, or needed "
-            "pitfalls you discovered, update it before finishing.\n"
-            "\n"
-            "<available_skills>\n"
-            + "\n".join(index_lines) + "\n"
-            "</available_skills>\n"
-            "\n"
-            "Only proceed without loading a skill if genuinely none are relevant to the task."
+        from agent.editable_task_prompts import render_editable_task_prompt_template
+
+        result = render_editable_task_prompt_template(
+            "skills-index.md",
+            SKILLS_INDEX_PROMPT_TEMPLATE,
+            {"available_skills": "\n".join(index_lines)},
         )
 
     # ── Store in LRU cache ────────────────────────────────────────────
@@ -1333,21 +1365,13 @@ def build_nous_subscription_prompt(valid_tool_names: "set[str] | None" = None) -
             return f"- {feature.label}: optional via Nous subscription"
         return f"- {feature.label}: not currently available"
 
-    lines = [
-        "# Nous Subscription",
-        "Nous subscription includes managed web tools (Firecrawl), image generation (FAL), OpenAI TTS, and browser automation (Browser Use) by default. Modal execution is optional.",
-        "Current capability status:",
-    ]
-    lines.extend(_status_line(feature) for feature in features.items())
-    lines.extend(
-        [
-            "When a Nous-managed feature is active, do not ask the user for Firecrawl, FAL, OpenAI TTS, or Browser-Use API keys.",
-            "If the user is not subscribed and asks for a capability that Nous subscription would unlock or simplify, suggest Nous subscription as one option alongside direct setup or local alternatives.",
-            "Do not mention subscription unless the user asks about it or it directly solves the current missing capability.",
-            "Useful commands: hermes setup, hermes setup tools, hermes setup terminal, hermes status.",
-        ]
+    from agent.editable_task_prompts import render_editable_task_prompt_template
+
+    return render_editable_task_prompt_template(
+        "nous-subscription.md",
+        NOUS_SUBSCRIPTION_PROMPT_TEMPLATE,
+        {"capability_status": "\n".join(_status_line(feature) for feature in features.items())},
     )
-    return "\n".join(lines)
 
 
 # =========================================================================

@@ -1071,6 +1071,88 @@ class TestBuildSystemPrompt:
         prompt = agent._build_system_prompt(system_message="Custom instruction")
         assert "Custom instruction" in prompt
 
+    def test_seeds_editable_task_prompt_files(self, agent):
+        from hermes_constants import get_hermes_home
+
+        prompt = agent._build_system_prompt()
+        root = get_hermes_home() / "prompts" / "task"
+
+        assert DEFAULT_AGENT_IDENTITY in prompt
+        assert (root / "README.md").exists()
+        assert (root / "identity.md").read_text(encoding="utf-8").strip() == DEFAULT_AGENT_IDENTITY
+        assert (root / "task-completion.md").exists()
+        assert (root / "skills-index.md").exists()
+        assert (root / "platform" / "telegram.md").exists()
+
+    def test_uses_user_edited_task_prompt_file(self, agent):
+        from agent.prompt_builder import TASK_COMPLETION_GUIDANCE
+        from hermes_constants import get_hermes_home
+
+        root = get_hermes_home() / "prompts" / "task"
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "task-completion.md").write_text(
+            "Treat every task as part of the roleplay while still using tools.",
+            encoding="utf-8",
+        )
+
+        prompt = agent._build_system_prompt()
+
+        assert "Treat every task as part of the roleplay" in prompt
+        assert TASK_COMPLETION_GUIDANCE not in prompt
+
+    def test_empty_editable_task_prompt_file_disables_section(self, agent):
+        from agent.prompt_builder import TASK_COMPLETION_GUIDANCE
+        from hermes_constants import get_hermes_home
+
+        root = get_hermes_home() / "prompts" / "task"
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "task-completion.md").write_text("", encoding="utf-8")
+
+        prompt = agent._build_system_prompt()
+
+        assert TASK_COMPLETION_GUIDANCE not in prompt
+
+    def test_skills_index_template_is_editable_but_keeps_dynamic_list(self):
+        from agent.prompt_builder import clear_skills_system_prompt_cache
+        from hermes_constants import get_hermes_home
+
+        home = get_hermes_home()
+        prompt_root = home / "prompts" / "task"
+        prompt_root.mkdir(parents=True, exist_ok=True)
+        (prompt_root / "skills-index.md").write_text(
+            "Roleplay-compatible skill shelf:\n{{available_skills}}\nEnd shelf.",
+            encoding="utf-8",
+        )
+        skill_dir = home / "skills" / "coding" / "story-debugger"
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        (skill_dir / "SKILL.md").write_text(
+            "---\nname: story-debugger\ndescription: Debug code in character.\n---\nUse tools.",
+            encoding="utf-8",
+        )
+        clear_skills_system_prompt_cache(clear_snapshot=True)
+
+        with (
+            patch(
+                "run_agent.get_tool_definitions",
+                return_value=_make_tool_defs("web_search", "skills_list", "skill_view", "skill_manage"),
+            ),
+            patch("run_agent.check_toolset_requirements", return_value={}),
+            patch("run_agent.OpenAI"),
+        ):
+            a = AIAgent(
+                api_key="test-key-1234567890",
+                base_url="https://openrouter.ai/api/v1",
+                quiet_mode=True,
+                skip_context_files=True,
+                skip_memory=True,
+            )
+            a.client = MagicMock()
+            prompt = a._build_system_prompt()
+
+        assert "Roleplay-compatible skill shelf:" in prompt
+        assert "story-debugger: Debug code in character." in prompt
+        assert "End shelf." in prompt
+
     def test_memory_guidance_when_memory_tool_loaded(self, agent_with_memory_tool):
         from agent.prompt_builder import MEMORY_GUIDANCE
 
