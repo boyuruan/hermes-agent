@@ -116,6 +116,10 @@ COMMAND_REGISTRY: list[CommandDef] = [
                gateway_only=True, aliases=("set-home",)),
     CommandDef("resume", "Resume a previously-named session", "Session",
                args_hint="[name]"),
+    CommandDef("presence", "Switch to persona-first presence mode in a fresh session", "Session",
+               aliases=("soul",)),
+    CommandDef("task", "Switch to full task-agent mode in a fresh session", "Session",
+               aliases=("agent",)),
 
     # Configuration
     CommandDef("sessions", "Browse and resume previous sessions", "Session"),

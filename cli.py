@@ -415,6 +415,20 @@ def load_cli_config() -> Dict[str, Any]:
             "enabled": True,      # Auto-compress when approaching context limit
             "threshold": 0.50,    # Compress at 50% of model's context limit
         },
+        "persona": {
+            "enabled": True,
+            "default_mode": "presence",
+            "soul_path": "",
+            "toolsets": ["delegation", "memory"],
+            "disabled_toolsets": [],
+            "memory_enabled": True,
+            "user_profile_enabled": True,
+            "memory_limit": 6,
+            "memory_char_limit": 1200,
+            "user_char_limit": 900,
+            "external_memory_provider": False,
+            "gateway_default_mode": {},
+        },
         "agent": {
             "max_turns": 90,  # Default max tool-calling iterations (shared with subagents)
             "verbose": False,
@@ -3269,6 +3283,8 @@ class HermesCLI:
         # Parse and validate toolsets
         self.enabled_toolsets = toolsets
         self.disabled_toolsets = CLI_CONFIG["agent"].get("disabled_toolsets") or []
+        from agent.prompt_modes import resolve_prompt_mode
+        self.prompt_mode = resolve_prompt_mode(config=CLI_CONFIG, platform="cli")
 
         if toolsets and "all" not in toolsets and "*" not in toolsets:
             # Validate each toolset — MCP server names are resolved via
@@ -5200,6 +5216,7 @@ class HermesCLI:
                 openrouter_min_coding_score=self._openrouter_min_coding_score,
                 session_id=self.session_id,
                 platform="cli",
+                prompt_mode=self.prompt_mode,
                 session_db=self._session_db,
                 clarify_callback=self._clarify_callback,
                 reasoning_callback=self._current_reasoning_callback(),
@@ -6764,6 +6781,37 @@ class HermesCLI:
                 print(f"(^_^)v New session started: {title}")
             else:
                 print("(^_^)v New session started!")
+
+    def _handle_prompt_mode_command(self, mode: str) -> None:
+        """Switch prompt mode on a fresh CLI session."""
+        from agent.prompt_modes import normalize_prompt_mode
+
+        new_mode = normalize_prompt_mode(mode)
+        if new_mode == self.prompt_mode and not self.conversation_history:
+            label = "presence" if new_mode == "presence" else "task"
+            _cprint(f"  Already in {label} mode.")
+            return
+
+        old_agent = self.agent
+        old_history = list(self.conversation_history)
+        if old_agent is not None:
+            try:
+                old_agent.shutdown_memory_provider(old_history)
+            except Exception:
+                pass
+            self._notify_session_boundary("on_session_finalize")
+            try:
+                old_agent.close()
+            except Exception:
+                pass
+            self.agent = None
+
+        self.prompt_mode = new_mode
+        self.new_session(silent=True)
+        if new_mode == "presence":
+            _cprint("  Presence mode enabled. Started a fresh persona-first session.")
+        else:
+            _cprint("  Task mode enabled. Started a fresh full-agent session.")
 
     def _handle_handoff_command(self, cmd_original: str) -> bool:
         """Handle ``/handoff <platform>`` — transfer this CLI session to a gateway platform.
@@ -8928,6 +8976,10 @@ class HermesCLI:
             ) is None:
                 return
             self.new_session(title=title)
+        elif canonical == "presence":
+            self._handle_prompt_mode_command("presence")
+        elif canonical == "task":
+            self._handle_prompt_mode_command("task")
         elif canonical == "resume":
             self._handle_resume_command(cmd_original)
         elif canonical == "sessions":
@@ -9304,6 +9356,7 @@ class HermesCLI:
                     verbose_logging=False,
                     session_id=task_id,
                     platform="cli",
+                    prompt_mode="task",
                     session_db=self._session_db,
                     reasoning_config=self.reasoning_config,
                     service_tier=self.service_tier,

@@ -121,11 +121,17 @@ class MemoryStore:
         Tool responses always reflect this live state.
     """
 
-    def __init__(self, memory_char_limit: int = 2200, user_char_limit: int = 1375):
+    def __init__(
+        self,
+        memory_char_limit: int = 2200,
+        user_char_limit: int = 1375,
+        snapshot_entry_limit: Optional[int] = None,
+    ):
         self.memory_entries: List[str] = []
         self.user_entries: List[str] = []
         self.memory_char_limit = memory_char_limit
         self.user_char_limit = user_char_limit
+        self.snapshot_entry_limit = snapshot_entry_limit
         # Frozen snapshot for system prompt -- set once at load_from_disk()
         self._system_prompt_snapshot: Dict[str, str] = {"memory": "", "user": ""}
 
@@ -157,17 +163,32 @@ class MemoryStore:
         self.memory_entries = list(dict.fromkeys(self.memory_entries))
         self.user_entries = list(dict.fromkeys(self.user_entries))
 
+        snapshot_memory = self._limit_snapshot_entries(self.memory_entries)
+        snapshot_user = self._limit_snapshot_entries(self.user_entries)
+
         # Sanitize entries for the system-prompt snapshot only.  Live state
         # (memory_entries / user_entries) keeps the raw text so the user
         # can see + remove poisoned entries via the memory tool.
-        sanitized_memory = self._sanitize_entries_for_snapshot(self.memory_entries, "MEMORY.md")
-        sanitized_user = self._sanitize_entries_for_snapshot(self.user_entries, "USER.md")
+        sanitized_memory = self._sanitize_entries_for_snapshot(snapshot_memory, "MEMORY.md")
+        sanitized_user = self._sanitize_entries_for_snapshot(snapshot_user, "USER.md")
 
         # Capture frozen snapshot for system prompt injection
         self._system_prompt_snapshot = {
             "memory": self._render_block("memory", sanitized_memory),
             "user": self._render_block("user", sanitized_user),
         }
+
+    def _limit_snapshot_entries(self, entries: List[str]) -> List[str]:
+        """Return the newest entries that may enter the frozen prompt snapshot."""
+        if self.snapshot_entry_limit is None:
+            return list(entries)
+        try:
+            limit = int(self.snapshot_entry_limit)
+        except (TypeError, ValueError):
+            return list(entries)
+        if limit <= 0:
+            return []
+        return list(entries[-limit:])
 
     @staticmethod
     def _sanitize_entries_for_snapshot(entries: List[str], filename: str) -> List[str]:
@@ -655,6 +676,11 @@ MEMORY_SCHEMA = {
         "Save durable information to persistent memory that survives across sessions. "
         "Memory is injected into future turns, so keep it compact and focused on facts "
         "that will still matter later.\n\n"
+        "PRESENCE MODE: when running as a persona/roleplay presence, use memory "
+        "primarily for relationship continuity, user preferences, boundaries, "
+        "communication style, emotional context, and stable details that help the "
+        "relationship feel continuous. Do not turn task progress into relationship "
+        "memory.\n\n"
         "WHEN TO SAVE (do this proactively, don't wait to be asked):\n"
         "- User corrects you or says 'remember this' / 'don't do that again'\n"
         "- User shares a preference, habit, or personal detail (name, role, timezone, coding style)\n"
@@ -669,7 +695,9 @@ MEMORY_SCHEMA = {
         "necessary later, save it as a skill with the skill tool.\n\n"
         "TWO TARGETS:\n"
         "- 'user': who the user is -- name, role, preferences, communication style, pet peeves\n"
-        "- 'memory': your notes -- environment facts, project conventions, tool quirks, lessons learned\n\n"
+        "- 'memory': your notes -- relationship continuity in presence mode; "
+        "environment facts, project conventions, tool quirks, and lessons learned "
+        "in task mode\n\n"
         "ACTIONS: add (new entry), replace (update existing -- old_text identifies it), "
         "remove (delete -- old_text identifies it).\n\n"
         "SKIP: trivial/obvious info, things easily re-discovered, raw data dumps, and temporary task state."
@@ -717,7 +745,4 @@ registry.register(
     check_fn=check_memory_requirements,
     emoji="🧠",
 )
-
-
-
 

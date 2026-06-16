@@ -525,6 +525,17 @@ _HEARTBEAT_INTERVAL = 30  # seconds between parent activity heartbeats during de
 _HEARTBEAT_STALE_CYCLES_IDLE = 15  # 15 * 30s = 450s idle between turns → stale
 _HEARTBEAT_STALE_CYCLES_IN_TOOL = 40  # 40 * 30s = 1200s stuck on same tool → stale
 DEFAULT_TOOLSETS = ["terminal", "file", "web"]
+PRESENCE_CHILD_REQUESTABLE_TOOLSETS = ["skills"]
+
+
+def _is_presence_parent(parent_agent) -> bool:
+    """Return True when a persona-first parent is delegating work."""
+    try:
+        from agent.prompt_modes import is_presence_mode
+
+        return is_presence_mode(getattr(parent_agent, "prompt_mode", "task"))
+    except Exception:
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -926,12 +937,31 @@ def _build_child_agent(
 
     delegation_cfg = _load_config()
 
-    # When no explicit toolsets given, inherit from parent's enabled toolsets
-    # so disabled tools (e.g. web) don't leak to subagents.
+    # When no explicit toolsets are given, inherit from the parent's enabled
+    # toolsets so disabled tools (e.g. web) don't leak to subagents.
+    #
+    # Presence-mode parents are intentionally different: they only expose
+    # delegate_task directly, but their children should be task/work agents.
+    # Give those children the normal subagent work defaults, plus any extra
+    # non-delegation toolsets the user explicitly put on persona.toolsets.
     # Note: enabled_toolsets=None means "all tools enabled" (the default),
     # so we must derive effective toolsets from the parent's loaded tools.
     parent_enabled = getattr(parent_agent, "enabled_toolsets", None)
-    if parent_enabled is not None:
+    presence_parent = _is_presence_parent(parent_agent)
+    presence_default_toolsets = None
+    if presence_parent:
+        presence_default_toolsets = set(DEFAULT_TOOLSETS)
+        parent_toolsets = set(DEFAULT_TOOLSETS)
+        parent_toolsets.update(PRESENCE_CHILD_REQUESTABLE_TOOLSETS)
+        if parent_enabled is not None:
+            explicit_presence_extras = {
+                str(t).strip()
+                for t in parent_enabled
+                if str(t).strip() and str(t).strip() != "delegation"
+            }
+            parent_toolsets.update(explicit_presence_extras)
+            presence_default_toolsets.update(explicit_presence_extras)
+    elif parent_enabled is not None:
         parent_toolsets = set(parent_enabled)
     elif parent_agent and hasattr(parent_agent, "valid_tool_names"):
         # enabled_toolsets is None (all tools) — derive from loaded tool names
@@ -956,6 +986,13 @@ def _build_child_agent(
                 child_toolsets, parent_toolsets
             )
         child_toolsets = _strip_blocked_tools(child_toolsets)
+    elif presence_parent:
+        default_source = presence_default_toolsets or set(DEFAULT_TOOLSETS)
+        ordered_toolsets = [t for t in DEFAULT_TOOLSETS if t in default_source]
+        ordered_toolsets.extend(
+            sorted(t for t in default_source if t not in set(DEFAULT_TOOLSETS))
+        )
+        child_toolsets = _strip_blocked_tools(ordered_toolsets)
     elif parent_agent and parent_enabled is not None:
         child_toolsets = _strip_blocked_tools(parent_enabled)
     elif parent_toolsets:
@@ -1124,6 +1161,7 @@ def _build_child_agent(
         ephemeral_system_prompt=child_prompt,
         log_prefix=f"[subagent-{task_index}]",
         platform=parent_agent.platform,
+        prompt_mode="task",
         skip_context_files=True,
         skip_memory=True,
         clarify_callback=None,
@@ -2724,7 +2762,10 @@ DELEGATE_TASK_SCHEMA = {
                 "items": {"type": "string"},
                 "description": (
                     "Toolsets to enable for this subagent. "
-                    "Default: inherits your enabled toolsets. "
+                    "Default: inherits your enabled toolsets. In presence mode, "
+                    "the default work subagent toolsets are ['terminal', 'file', 'web']. "
+                    "If the user mentions an installed skill, include 'skills' "
+                    "so the work subagent can list/view the relevant skill on demand. "
                     f"Available toolsets: {_TOOLSET_LIST_STR}. "
                     "Common patterns: ['terminal', 'file'] for code work, "
                     "['web'] for research, ['browser'] for web interaction, "

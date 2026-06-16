@@ -7781,6 +7781,18 @@ class GatewayRunner:
                 # doesn't think an agent is still active.
                 return await self._handle_reset_command(event)
 
+            if _cmd_def_inner and _cmd_def_inner.name in {"presence", "task"}:
+                await self._interrupt_and_clear_session(
+                    _quick_key,
+                    source,
+                    interrupt_reason=_INTERRUPT_REASON_RESET,
+                    invalidation_reason="prompt_mode_command",
+                )
+                return await self._handle_prompt_mode_command(
+                    event,
+                    _cmd_def_inner.name,
+                )
+
             # /queue <prompt> — queue without interrupting.
             # Semantics: each /queue invocation produces its own full agent
             # turn, processed in FIFO order after the current run (and any
@@ -8170,6 +8182,9 @@ class GatewayRunner:
                 ),
                 execute=_do_reset,
             )
+
+        if canonical in {"presence", "task"}:
+            return await self._handle_prompt_mode_command(event, canonical)
 
         if canonical == "topic":
             return await self._handle_topic_command(event)
@@ -9272,6 +9287,7 @@ class GatewayRunner:
                                     skip_memory=True,
                                     enabled_toolsets=["memory"],
                                     session_id=session_entry.session_id,
+                                    prompt_mode="task",
                                 )
                                 try:
                                     _hyg_agent._print_fn = lambda *a, **kw: None
@@ -10211,6 +10227,43 @@ class GatewayRunner:
         if session_info:
             return EphemeralReply(f"{header}\n\n{session_info}{_tip_line}")
         return EphemeralReply(f"{header}{_tip_line}")
+
+    async def _handle_prompt_mode_command(
+        self,
+        event: MessageEvent,
+        mode: str,
+    ) -> Union[str, EphemeralReply]:
+        """Handle /presence and /task by switching mode at a session boundary."""
+        from agent.prompt_modes import normalize_prompt_mode
+
+        source = event.source
+        session_key = self._session_key_for_source(source)
+        new_mode = normalize_prompt_mode(mode)
+
+        # Ensure there is an entry to carry the prompt-mode override through
+        # reset_session(), then store the override before the reset.
+        entry = self.session_store.get_or_create_session(source)
+        current_mode = normalize_prompt_mode(getattr(entry, "prompt_mode", None))
+        self.session_store.set_prompt_mode(session_key, new_mode)
+
+        reset_reply = await self._handle_reset_command(event)
+        if new_mode == "presence":
+            prefix = (
+                "Presence mode enabled. This chat is now persona-first and "
+                "uses SOUL.md plus a small continuity memory snapshot."
+            )
+        else:
+            prefix = (
+                "Task mode enabled. This chat is now using the full Hermes "
+                "agent prompt, tools, skills, and workspace context."
+            )
+        if current_mode == new_mode:
+            prefix = f"Already in {new_mode} mode. Started a fresh session anyway."
+
+        text = f"{prefix}\n\n{str(reset_reply)}" if reset_reply else prefix
+        if isinstance(reset_reply, EphemeralReply):
+            return EphemeralReply(text, ttl_seconds=reset_reply.ttl_seconds)
+        return text
 
     async def _handle_profile_command(self, event: MessageEvent) -> str:
         """Handle /profile — show active profile name and home directory."""
@@ -12667,6 +12720,7 @@ class GatewayRunner:
                     provider_data_collection=pr.get("data_collection"),
                     session_id=task_id,
                     platform=platform_key,
+                    prompt_mode="task",
                     user_id=source.user_id,
                     user_id_alt=source.user_id_alt,
                     user_name=source.user_name,
@@ -13184,6 +13238,7 @@ class GatewayRunner:
                 skip_memory=True,
                 enabled_toolsets=["memory"],
                 session_id=session_entry.session_id,
+                prompt_mode="task",
             )
             try:
                 tmp_agent._print_fn = lambda *a, **kw: None
@@ -16118,6 +16173,16 @@ class GatewayRunner:
         ("compression", "protect_last_n"),
         ("agent", "disabled_toolsets"),
         ("memory", "provider"),
+        ("persona", "enabled"),
+        ("persona", "default_mode"),
+        ("persona", "soul_path"),
+        ("persona", "toolsets"),
+        ("persona", "disabled_toolsets"),
+        ("persona", "memory_limit"),
+        ("persona", "memory_char_limit"),
+        ("persona", "user_char_limit"),
+        ("persona", "external_memory_provider"),
+        ("persona", "gateway_default_mode"),
     )
 
     _HONCHO_CACHE_BUSTING_KEYS = (
@@ -16211,6 +16276,7 @@ class GatewayRunner:
         cache_keys: dict | None = None,
         user_id: str | None = None,
         user_id_alt: str | None = None,
+        prompt_mode: str = "task",
     ) -> str:
         """Compute a stable string key from agent config values.
 
@@ -16261,6 +16327,7 @@ class GatewayRunner:
                 # reasoning_config excluded — it's set per-message on the
                 # cached agent and doesn't affect system prompt or tools.
                 ephemeral_prompt or "",
+                prompt_mode or "task",
                 _cache_keys_sorted,
                 str(user_id or ""),
                 str(user_id_alt or ""),
@@ -16269,6 +16336,26 @@ class GatewayRunner:
             default=str,
         )
         return hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+    def _resolve_gateway_prompt_mode(
+        self,
+        *,
+        user_config: dict | None,
+        source: "SessionSource",
+        session_key: str,
+    ) -> str:
+        """Resolve prompt mode for a gateway session."""
+        from agent.prompt_modes import normalize_prompt_mode, resolve_prompt_mode
+
+        try:
+            entry = self.session_store._entries.get(session_key)
+            if entry is not None and getattr(entry, "prompt_mode", None):
+                return normalize_prompt_mode(entry.prompt_mode)
+        except Exception:
+            pass
+
+        platform_key = _platform_config_key(source.platform)
+        return resolve_prompt_mode(config=user_config, platform=platform_key)
 
     def _apply_session_model_override(
         self, session_key: str, model: str, runtime_kwargs: dict
@@ -17836,6 +17923,11 @@ class GatewayRunner:
                 )
 
             turn_route = self._resolve_turn_agent_config(message, model, runtime_kwargs)
+            prompt_mode = self._resolve_gateway_prompt_mode(
+                user_config=user_config,
+                source=source,
+                session_key=session_key,
+            )
 
             # Check agent cache — reuse the AIAgent from the previous message
             # in this session to preserve the frozen system prompt and tool
@@ -17848,6 +17940,7 @@ class GatewayRunner:
                 cache_keys=self._extract_cache_busting_config(user_config),
                 user_id=getattr(source, "user_id", None),
                 user_id_alt=getattr(source, "user_id_alt", None),
+                prompt_mode=prompt_mode,
             )
             agent = None
             _cache_lock = getattr(self, "_agent_cache_lock", None)
@@ -17890,6 +17983,7 @@ class GatewayRunner:
                     provider_data_collection=pr.get("data_collection"),
                     session_id=session_id,
                     platform=platform_key,
+                    prompt_mode=prompt_mode,
                     user_id=source.user_id,
                     user_id_alt=source.user_id_alt,
                     user_name=source.user_name,

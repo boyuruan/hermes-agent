@@ -1475,6 +1475,56 @@ class TestChildCredentialPoolResolution(unittest.TestCase):
             self.assertEqual(mock_child._credential_pool, mock_pool)
 
     @patch("tools.delegate_tool._load_config", return_value={})
+    def test_presence_parent_spawns_task_mode_work_child(self, mock_cfg):
+        parent = _make_mock_parent()
+        parent.prompt_mode = "presence"
+        parent.enabled_toolsets = ["delegation", "memory"]
+
+        with patch("run_agent.AIAgent") as MockAgent:
+            mock_child = MagicMock()
+            MockAgent.return_value = mock_child
+
+            _build_child_agent(
+                task_index=0,
+                goal="Work from a presence session",
+                context=None,
+                toolsets=None,
+                model=None,
+                max_iterations=10,
+                parent_agent=parent,
+                task_count=1,
+            )
+
+        kwargs = MockAgent.call_args[1]
+        self.assertEqual(kwargs["prompt_mode"], "task")
+        self.assertEqual(kwargs["enabled_toolsets"], ["terminal", "file", "web"])
+
+    @patch("tools.delegate_tool._load_config", return_value={})
+    def test_presence_parent_can_request_skills_child_toolset(self, mock_cfg):
+        parent = _make_mock_parent()
+        parent.prompt_mode = "presence"
+        parent.enabled_toolsets = ["delegation", "memory"]
+
+        with patch("run_agent.AIAgent") as MockAgent:
+            mock_child = MagicMock()
+            MockAgent.return_value = mock_child
+
+            _build_child_agent(
+                task_index=0,
+                goal="Inspect a named skill",
+                context=None,
+                toolsets=["skills"],
+                model=None,
+                max_iterations=10,
+                parent_agent=parent,
+                task_count=1,
+            )
+
+        kwargs = MockAgent.call_args[1]
+        self.assertEqual(kwargs["prompt_mode"], "task")
+        self.assertEqual(kwargs["enabled_toolsets"], ["skills"])
+
+    @patch("tools.delegate_tool._load_config", return_value={})
     def test_build_child_agent_preserves_mcp_toolsets_by_default(self, mock_cfg):
         parent = _make_mock_parent()
         parent.enabled_toolsets = ["web", "browser", "mcp-MiniMax"]

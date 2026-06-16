@@ -1366,12 +1366,14 @@ def _truncate_content(content: str, filename: str, max_chars: int = CONTEXT_FILE
     return head + marker + tail
 
 
-def load_soul_md() -> Optional[str]:
-    """Load SOUL.md from HERMES_HOME and return its content, or None.
+def load_soul_md(path: Optional[str] = None) -> Optional[str]:
+    """Load SOUL.md and return its content, or None.
 
-    Used as the agent identity (slot #1 in the system prompt).  When this
-    returns content, ``build_context_files_prompt`` should be called with
-    ``skip_soul=True`` so SOUL.md isn't injected twice.
+    Used as the agent identity (slot #1 in the system prompt).  By default
+    this reads ``SOUL.md`` from HERMES_HOME.  ``path`` is an optional
+    presence-mode override; relative paths are resolved under HERMES_HOME.
+    When this returns content, ``build_context_files_prompt`` should be
+    called with ``skip_soul=True`` so SOUL.md isn't injected twice.
     """
     try:
         from hermes_cli.config import ensure_hermes_home
@@ -1379,7 +1381,15 @@ def load_soul_md() -> Optional[str]:
     except Exception as e:
         logger.debug("Could not ensure HERMES_HOME before loading SOUL.md: %s", e)
 
-    soul_path = get_hermes_home() / "SOUL.md"
+    if path:
+        try:
+            soul_path = Path(os.path.expandvars(path)).expanduser()
+            if not soul_path.is_absolute():
+                soul_path = get_hermes_home() / soul_path
+        except Exception:
+            soul_path = get_hermes_home() / "SOUL.md"
+    else:
+        soul_path = get_hermes_home() / "SOUL.md"
     if not soul_path.exists():
         return None
     try:

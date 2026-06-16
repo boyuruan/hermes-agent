@@ -440,6 +440,7 @@ class SessionEntry:
     display_name: Optional[str] = None
     platform: Optional[Platform] = None
     chat_type: str = "dm"
+    prompt_mode: Optional[str] = None
     
     # Token tracking
     input_tokens: int = 0
@@ -500,6 +501,7 @@ class SessionEntry:
             "display_name": self.display_name,
             "platform": self.platform.value if self.platform else None,
             "chat_type": self.chat_type,
+            "prompt_mode": self.prompt_mode,
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
             "cache_read_tokens": self.cache_read_tokens,
@@ -556,6 +558,7 @@ class SessionEntry:
             display_name=data.get("display_name"),
             platform=platform,
             chat_type=data.get("chat_type", "dm"),
+            prompt_mode=data.get("prompt_mode"),
             input_tokens=data.get("input_tokens", 0),
             output_tokens=data.get("output_tokens", 0),
             cache_read_tokens=data.get("cache_read_tokens", 0),
@@ -970,6 +973,18 @@ class SessionStore:
                     entry.last_prompt_tokens = last_prompt_tokens
                 self._save()
 
+    def set_prompt_mode(self, session_key: str, prompt_mode: Optional[str]) -> bool:
+        """Persist the prompt mode override for a gateway session key."""
+        with self._lock:
+            self._ensure_loaded_locked()
+
+            if session_key not in self._entries:
+                return False
+            self._entries[session_key].prompt_mode = prompt_mode
+            self._entries[session_key].updated_at = _now()
+            self._save()
+            return True
+
     def suspend_session(self, session_key: str) -> bool:
         """Mark a session as suspended so it auto-resets on next access.
 
@@ -1154,6 +1169,7 @@ class SessionStore:
                 display_name=display_name if display_name is not None else old_entry.display_name,
                 platform=old_entry.platform,
                 chat_type=old_entry.chat_type,
+                prompt_mode=old_entry.prompt_mode,
                 is_fresh_reset=True,
             )
 
@@ -1215,6 +1231,7 @@ class SessionStore:
                 display_name=old_entry.display_name,
                 platform=old_entry.platform,
                 chat_type=old_entry.chat_type,
+                prompt_mode=old_entry.prompt_mode,
             )
 
             self._entries[session_key] = new_entry

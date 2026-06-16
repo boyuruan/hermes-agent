@@ -805,6 +805,30 @@ DEFAULT_CONFIG = {
     "fallback_providers": [],
     "credential_pool_strategies": {},
     "toolsets": ["hermes-cli"],
+    "persona": {
+        # Persona-first prompt mode. Set ``enabled: false`` in user config to
+        # keep sessions on the full task-agent prompt by default.
+        "enabled": True,
+        # Values: task/agent or presence/soul/persona.
+        "default_mode": "presence",
+        # Optional SOUL.md override. Empty means profile-scoped SOUL.md.
+        "soul_path": "",
+        # Presence mode keeps direct tools minimal: memory for relationship
+        # continuity, delegation for task-mode work handoff.
+        "toolsets": ["delegation", "memory"],
+        "disabled_toolsets": [],
+        # Built-in MEMORY.md / USER.md continuity snapshot for presence mode.
+        "memory_enabled": True,
+        "user_profile_enabled": True,
+        "memory_limit": 6,
+        "memory_char_limit": 1200,
+        "user_char_limit": 900,
+        # External memory providers can be much broader/dynamic; keep them
+        # opt-in for persona sessions.
+        "external_memory_provider": False,
+        # Per-platform defaults for gateway chats, e.g. telegram: presence.
+        "gateway_default_mode": {},
+    },
     "agent": {
         "max_turns": 90,
         # Inactivity timeout for gateway agent execution (seconds).

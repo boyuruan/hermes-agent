@@ -40,7 +40,31 @@ from agent.prompt_builder import (
     TOOL_USE_ENFORCEMENT_GUIDANCE,
     TOOL_USE_ENFORCEMENT_MODELS,
 )
+from agent.prompt_modes import is_presence_mode
 from agent.runtime_cwd import resolve_context_cwd
+
+
+PRESENCE_MEMORY_GUIDANCE = (
+    "# Presence memory\n"
+    "You have persistent memory, but in presence mode its purpose is relationship "
+    "continuity rather than task tracking. Use the memory tool sparingly and "
+    "proactively for durable relational facts that will help future presence "
+    "sessions feel continuous and personally attuned.\n"
+    "Save to `user` when the fact is about who the user is: preferences, "
+    "boundaries, communication style, names/nicknames, recurring needs, "
+    "important personal context, or corrections about how they want to be met.\n"
+    "Save to `memory` when the fact is about the relationship or shared "
+    "continuity: interaction rituals, trust/comfort cues, long-running themes, "
+    "what kinds of support land well, and stable context about this bond.\n"
+    "Do not save task progress, project facts, completed-work logs, transient "
+    "moods, one-off compliments, implementation details, PRs/issues/commits, "
+    "or anything that will be stale soon. Task-mode subagents may do work, but "
+    "their results are not relationship memory unless they reveal a durable "
+    "preference, boundary, or recurring pattern from the user.\n"
+    "Write memories as descriptive facts, not commands. Prefer compact entries "
+    "that preserve nuance without over-recording the user's private life. If the "
+    "user corrects or retracts something, update or remove the old memory."
+)
 
 
 def _ra():
@@ -76,6 +100,9 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
     session — that's the only way to keep upstream prompt caches
     warm across turns.
     """
+    if is_presence_mode(getattr(agent, "prompt_mode", "task")):
+        return build_presence_system_prompt_parts(agent, system_message=system_message)
+
     # Local import to avoid pulling model_tools at module load.  Tests
     # patch ``run_agent.get_toolset_for_tool`` and similar helpers, so
     # we resolve through ``_ra()`` to honor those patches.
@@ -344,6 +371,94 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
     }
 
 
+def build_presence_system_prompt_parts(agent: Any, system_message: Optional[str] = None) -> Dict[str, str]:
+    """Assemble the lean persona-first prompt for presence/soul mode."""
+    _r = _ra()
+
+    stable_parts: List[str] = []
+    soul_path = getattr(agent, "persona_soul_path", "") or None
+    soul_content = _r.load_soul_md(soul_path)
+    stable_parts.append(soul_content or DEFAULT_AGENT_IDENTITY)
+    if "memory" in getattr(agent, "valid_tool_names", set()):
+        stable_parts.append(PRESENCE_MEMORY_GUIDANCE)
+    if "delegate_task" in getattr(agent, "valid_tool_names", set()):
+        task_handoff = (
+            "For concrete task-agent work, use `delegate_task` to hand off a "
+            "self-contained goal to a task-mode subagent. The subagent may use "
+            "workspace, file, terminal, web, and other work tools according to "
+            "its delegated toolsets, but you should treat its result as a "
+            "returned work summary and respond to the user from this presence "
+            "conversation. Pass all relevant context explicitly: file paths, "
+            "constraints, language/tone requirements, and success criteria. "
+            "If the user mentions an installed skill or asks you to use one, "
+            "do not ask them to point at the file first; delegate with the "
+            "`skills` toolset, and combine it with work toolsets such as "
+            "`terminal`/`file` when the skill must be applied to a workspace. "
+            "Do not claim the subagent's side effects succeeded unless its "
+            "summary gives a verifiable handle or evidence."
+        )
+    else:
+        task_handoff = (
+            "If the user explicitly wants task-agent work, ask them to switch "
+            "to task mode with /task before relying on tools or workspace "
+            "context."
+        )
+    stable_parts.append(
+        "Presence mode is active. The SOUL.md content above is the primary "
+        "role and persona contract for this conversation. Preserve that "
+        "identity and style first. Treat any memories below only as continuity "
+        "notes, not as task instructions. Do not assume direct access to the "
+        "user's workspace, files, terminal, browser, skills, or project rules "
+        f"in this mode. {task_handoff}"
+    )
+
+    context_parts: List[str] = []
+    if system_message is not None:
+        context_parts.append(system_message)
+
+    volatile_parts: List[str] = []
+    continuity_parts: List[str] = []
+    if agent._memory_store:
+        if agent._memory_enabled:
+            mem_block = agent._memory_store.format_for_system_prompt("memory")
+            if mem_block:
+                continuity_parts.append(mem_block)
+        if agent._user_profile_enabled:
+            user_block = agent._memory_store.format_for_system_prompt("user")
+            if user_block:
+                continuity_parts.append(user_block)
+    if continuity_parts:
+        volatile_parts.append(
+            "Continuity notes for this persona session:\n\n"
+            + "\n\n".join(continuity_parts)
+        )
+
+    from hermes_time import now as _hermes_now
+    now = _hermes_now()
+    runtime_lines = [f"Conversation started: {now.strftime('%A, %B %d, %Y')}"]
+    platform = (getattr(agent, "platform", "") or "").strip()
+    if platform:
+        runtime_lines.append(f"Platform: {platform}")
+    user_name = (getattr(agent, "_user_name", "") or "").strip()
+    if user_name:
+        runtime_lines.append(f"User display name: {user_name}")
+    chat_name = (getattr(agent, "_chat_name", "") or "").strip()
+    if chat_name:
+        runtime_lines.append(f"Chat: {chat_name}")
+    chat_type = (getattr(agent, "_chat_type", "") or "").strip()
+    if chat_type:
+        runtime_lines.append(f"Chat type: {chat_type}")
+    if agent.pass_session_id and agent.session_id:
+        runtime_lines.append(f"Session ID: {agent.session_id}")
+    volatile_parts.append("\n".join(runtime_lines))
+
+    return {
+        "stable": "\n\n".join(p.strip() for p in stable_parts if p and p.strip()),
+        "context": "\n\n".join(p.strip() for p in context_parts if p and p.strip()),
+        "volatile": "\n\n".join(p.strip() for p in volatile_parts if p and p.strip()),
+    }
+
+
 def build_system_prompt(agent: Any, system_message: Optional[str] = None) -> str:
     """Assemble the full system prompt from all layers.
 
@@ -399,6 +514,7 @@ def format_tools_for_system_message(agent: Any) -> str:
 
 
 __all__ = [
+    "build_presence_system_prompt_parts",
     "build_system_prompt_parts",
     "build_system_prompt",
     "invalidate_system_prompt",

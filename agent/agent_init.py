@@ -40,6 +40,13 @@ from agent.model_metadata import (
     query_ollama_num_ctx,
 )
 from agent.process_bootstrap import _install_safe_stdio
+from agent.prompt_modes import (
+    coerce_bool,
+    coerce_str_list,
+    is_presence_mode,
+    persona_config,
+    resolve_prompt_mode,
+)
 from agent.subdirectory_hints import SubdirectoryHintTracker
 from agent.think_scrubber import StreamingThinkScrubber
 from agent.tool_guardrails import (
@@ -190,6 +197,7 @@ def init_agent(
     skip_context_files: bool = False,
     load_soul_identity: bool = False,
     skip_memory: bool = False,
+    prompt_mode: str = None,
     session_db=None,
     parent_session_id: str = None,
     iteration_budget: "IterationBudget" = None,
@@ -248,8 +256,18 @@ def init_agent(
         load_soul_identity (bool): If True, still use ~/.hermes/SOUL.md as the primary
             identity even when skip_context_files=True. Project context files from the cwd
             remain skipped.
+        prompt_mode (str): "task" for the normal agent prompt, or "presence"/"soul"
+            for the persona-first prompt rooted in SOUL.md.
     """
     _install_safe_stdio()
+
+    # Load config early because prompt mode can change the tool surface and
+    # memory profile before tools/memory/context engines are initialized.
+    try:
+        from hermes_cli.config import load_config as _load_agent_config
+        _agent_cfg = _load_agent_config()
+    except Exception:
+        _agent_cfg = {}
 
     agent.model = model
     agent.max_iterations = max_iterations
@@ -276,8 +294,16 @@ def init_agent(
     # would mangle the escape sequences.  None = use builtins.print.
     agent._print_fn = None
     agent.background_review_callback = None  # Optional sync callback for gateway delivery
-    agent.skip_context_files = skip_context_files
-    agent.load_soul_identity = load_soul_identity
+    agent.prompt_mode = resolve_prompt_mode(
+        prompt_mode,
+        config=_agent_cfg,
+        platform=platform or "cli",
+    )
+    agent._persona_config = persona_config(_agent_cfg)
+    _presence_mode = is_presence_mode(agent.prompt_mode)
+    agent.persona_soul_path = str(agent._persona_config.get("soul_path") or "").strip()
+    agent.skip_context_files = True if _presence_mode else skip_context_files
+    agent.load_soul_identity = True if _presence_mode else load_soul_identity
     agent.pass_session_id = pass_session_id
     agent._credential_pool = credential_pool
     agent.log_prefix_chars = log_prefix_chars
@@ -449,7 +475,16 @@ def init_agent(
     agent.provider_data_collection = provider_data_collection
     agent.openrouter_min_coding_score = openrouter_min_coding_score
 
-    # Store toolset filtering options
+    # Store toolset filtering options. Presence mode is persona-first and
+    # defaults to memory + delegation: it can preserve relationship continuity
+    # and hand concrete work to task-mode subagents without directly receiving
+    # terminal/file/web tools.
+    if _presence_mode:
+        enabled_toolsets = coerce_str_list(
+            agent._persona_config.get("toolsets"),
+            default=["delegation", "memory"],
+        )
+        disabled_toolsets = coerce_str_list(agent._persona_config.get("disabled_toolsets"), default=[])
     agent.enabled_toolsets = enabled_toolsets
     agent.disabled_toolsets = disabled_toolsets
     
@@ -1035,18 +1070,15 @@ def init_agent(
         "max_iterations": agent.max_iterations,
         "reasoning_config": reasoning_config,
         "max_tokens": max_tokens,
+        "prompt_mode": agent.prompt_mode,
     }
     
     # In-memory todo list for task planning (one per agent/session)
     from tools.todo_tool import TodoStore
     agent._todo_store = TodoStore()
     
-    # Load config once for memory, skills, and compression sections
-    try:
-        from hermes_cli.config import load_config as _load_agent_config
-        _agent_cfg = _load_agent_config()
-    except Exception:
-        _agent_cfg = {}
+    # Config was loaded near the top of init_agent so prompt mode could shape
+    # tools before schema discovery. Reuse it for memory, skills, compression.
     try:
         agent._tool_guardrails = ToolCallGuardrailController(
             ToolCallGuardrailConfig.from_mapping(
@@ -1070,14 +1102,33 @@ def init_agent(
     if not skip_memory:
         try:
             mem_config = _agent_cfg.get("memory", {})
-            agent._memory_enabled = mem_config.get("memory_enabled", False)
-            agent._user_profile_enabled = mem_config.get("user_profile_enabled", False)
-            agent._memory_nudge_interval = int(mem_config.get("nudge_interval", 10))
+            if _presence_mode:
+                persona_mem = agent._persona_config
+                agent._memory_enabled = coerce_bool(persona_mem.get("memory_enabled"), True)
+                agent._user_profile_enabled = coerce_bool(persona_mem.get("user_profile_enabled"), True)
+                agent._memory_nudge_interval = int(
+                    persona_mem.get("memory_nudge_interval", mem_config.get("nudge_interval", 10))
+                )
+                memory_char_limit = int(
+                    persona_mem.get("memory_char_limit", mem_config.get("memory_char_limit", 1200))
+                )
+                user_char_limit = int(
+                    persona_mem.get("user_char_limit", mem_config.get("user_char_limit", 900))
+                )
+                snapshot_entry_limit = persona_mem.get("memory_limit", 6)
+            else:
+                agent._memory_enabled = mem_config.get("memory_enabled", False)
+                agent._user_profile_enabled = mem_config.get("user_profile_enabled", False)
+                agent._memory_nudge_interval = int(mem_config.get("nudge_interval", 10))
+                memory_char_limit = mem_config.get("memory_char_limit", 2200)
+                user_char_limit = mem_config.get("user_char_limit", 1375)
+                snapshot_entry_limit = None
             if agent._memory_enabled or agent._user_profile_enabled:
                 from tools.memory_tool import MemoryStore
                 agent._memory_store = MemoryStore(
-                    memory_char_limit=mem_config.get("memory_char_limit", 2200),
-                    user_char_limit=mem_config.get("user_char_limit", 1375),
+                    memory_char_limit=memory_char_limit,
+                    user_char_limit=user_char_limit,
+                    snapshot_entry_limit=snapshot_entry_limit,
                 )
                 agent._memory_store.load_from_disk()
         except Exception:
@@ -1088,7 +1139,11 @@ def init_agent(
     # Memory provider plugin (external — one at a time, alongside built-in)
     # Reads memory.provider from config to select which plugin to activate.
     agent._memory_manager = None
-    if not skip_memory:
+    _presence_external_memory = coerce_bool(
+        agent._persona_config.get("external_memory_provider"),
+        False,
+    )
+    if not skip_memory and (not _presence_mode or _presence_external_memory):
         try:
             _mem_provider_name = mem_config.get("provider", "") if mem_config else ""
 

@@ -23,6 +23,7 @@ class TestMemorySchema:
         assert "session_search" in description
         assert "like a diary" not in description
         assert "temporary task state" in description
+        assert "relationship continuity" in description
         assert ">80%" not in description
 
 
@@ -392,6 +393,19 @@ class TestMemoryStoreSnapshot:
 
     def test_empty_snapshot_returns_none(self, store):
         assert store.format_for_system_prompt("memory") is None
+
+    def test_snapshot_entry_limit_uses_newest_entries(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("tools.memory_tool.get_memory_dir", lambda: tmp_path)
+        mem_file = tmp_path / "MEMORY.md"
+        mem_file.write_text("oldest\n§\nmiddle\n§\nnewest", encoding="utf-8")
+
+        store = MemoryStore(snapshot_entry_limit=2)
+        store.load_from_disk()
+
+        snapshot = store.format_for_system_prompt("memory")
+        assert "oldest" not in snapshot
+        assert "middle" in snapshot
+        assert "newest" in snapshot
 
 
 # =========================================================================
