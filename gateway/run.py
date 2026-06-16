@@ -16355,7 +16355,18 @@ class GatewayRunner:
             pass
 
         platform_key = _platform_config_key(source.platform)
-        return resolve_prompt_mode(config=user_config, platform=platform_key)
+        config_for_prompt_mode = user_config if isinstance(user_config, dict) else {}
+        if "persona" not in config_for_prompt_mode:
+            try:
+                from hermes_cli.config import DEFAULT_CONFIG
+
+                config_for_prompt_mode = {
+                    **config_for_prompt_mode,
+                    "persona": dict(DEFAULT_CONFIG.get("persona") or {}),
+                }
+            except Exception:
+                pass
+        return resolve_prompt_mode(config=config_for_prompt_mode, platform=platform_key)
 
     def _apply_session_model_override(
         self, session_key: str, model: str, runtime_kwargs: dict
