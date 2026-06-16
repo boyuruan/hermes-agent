@@ -72,6 +72,7 @@ import logging
 from hermes_constants import get_hermes_home, display_hermes_home
 import os
 import re
+import threading
 from enum import Enum
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Set, Tuple
@@ -106,6 +107,7 @@ _REMOTE_ENV_BACKENDS = frozenset(
     {"docker", "singularity", "modal", "ssh", "daytona"}
 )
 _secret_capture_callback = None
+_secret_callback_tls = threading.local()
 
 
 def load_env() -> Dict[str, str]:
@@ -144,9 +146,22 @@ _INJECTION_PATTERNS: list = [
 ]
 
 
+def _get_secret_capture_callback():
+    callback = getattr(_secret_callback_tls, "secret_capture", None)
+    if callback is not None:
+        return callback
+    return _secret_capture_callback
+
+
 def set_secret_capture_callback(callback) -> None:
     global _secret_capture_callback
     _secret_capture_callback = callback
+    _secret_callback_tls.secret_capture = callback
+
+
+def set_thread_secret_capture_callback(callback) -> None:
+    """Register a secret-capture callback for the current worker thread only."""
+    _secret_callback_tls.secret_capture = callback
 
 
 def skill_matches_platform(frontmatter: Dict[str, Any]) -> bool:
@@ -330,7 +345,8 @@ def _capture_required_environment_variables(
             "gateway_setup_hint": _gateway_setup_hint(),
         }
 
-    if _secret_capture_callback is None:
+    secret_capture_callback = _get_secret_capture_callback()
+    if secret_capture_callback is None:
         return {
             "missing_names": missing_names,
             "setup_skipped": False,
@@ -348,7 +364,7 @@ def _capture_required_environment_variables(
             metadata["required_for"] = entry["required_for"]
 
         try:
-            callback_result = _secret_capture_callback(
+            callback_result = secret_capture_callback(
                 entry["name"],
                 entry["prompt"],
                 metadata,

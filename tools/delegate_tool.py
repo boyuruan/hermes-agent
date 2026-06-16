@@ -37,6 +37,9 @@ from toolsets import TOOLSETS
 # Must match hermes_cli.runtime_provider.RUNTIME_PROVIDER_TYPE_CUSTOM.
 _RUNTIME_PROVIDER_CUSTOM = "custom"
 from tools import file_state
+from tools.skills_tool import (
+    set_thread_secret_capture_callback as _set_subagent_secret_capture_cb,
+)
 from tools.terminal_tool import set_approval_callback as _set_subagent_approval_cb
 from utils import base_url_hostname, is_truthy_value
 
@@ -109,6 +112,39 @@ def _get_subagent_approval_callback():
     if is_truthy_value(val):
         return _subagent_auto_approve
     return _subagent_auto_deny
+
+
+def _subagent_secret_auto_skip(
+    var_name: str,
+    prompt: str,
+    metadata=None,
+) -> Dict[str, Any]:
+    """Skip interactive skill setup inside subagent worker threads."""
+    skill_name = (
+        (metadata or {}).get("skill_name") if isinstance(metadata, dict) else None
+    )
+    logger.warning(
+        "Subagent skipped interactive skill secret setup for %s%s.",
+        var_name,
+        f" while loading skill {skill_name}" if skill_name else "",
+    )
+    return {
+        "success": True,
+        "reason": "subagent_noninteractive",
+        "stored_as": var_name,
+        "validated": False,
+        "skipped": True,
+        "message": (
+            "Secret setup was skipped because subagents cannot prompt for "
+            "interactive credentials. Configure the secret in Hermes before "
+            "delegating this skill."
+        ),
+    }
+
+
+def _install_subagent_worker_callbacks(approval_callback, secret_callback) -> None:
+    _set_subagent_approval_cb(approval_callback)
+    _set_subagent_secret_capture_cb(secret_callback)
 
 # Build a description fragment listing toolsets available for subagents.
 # Excludes toolsets where ALL tools are blocked, composite/platform toolsets
@@ -1548,12 +1584,15 @@ def _run_single_child(
         child_timeout = _get_child_timeout()
         _timeout_executor = ThreadPoolExecutor(
             max_workers=1,
-            # Install a non-interactive approval callback in the worker thread
-            # so dangerous-command prompts from the subagent don't fall back to
-            # input() and deadlock the parent's prompt_toolkit TUI.
-            # Callback (deny vs approve) is governed by delegation.subagent_auto_approve.
-            initializer=_set_subagent_approval_cb,
-            initargs=(_get_subagent_approval_callback(),),
+            # Install non-interactive callbacks in the worker thread so
+            # subagents never block the parent prompt_toolkit TUI for approvals
+            # or skill credential setup. Dangerous-command approval is governed
+            # by delegation.subagent_auto_approve; skill secrets always skip.
+            initializer=_install_subagent_worker_callbacks,
+            initargs=(
+                _get_subagent_approval_callback(),
+                _subagent_secret_auto_skip,
+            ),
         )
         # Capture the worker thread so the timeout diagnostic can dump its
         # Python stack (see #14726 — 0-API-call hangs are opaque without it).

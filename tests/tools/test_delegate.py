@@ -2664,6 +2664,54 @@ class TestSubagentApprovalCallback(unittest.TestCase):
         # Parent's callback slot is still empty (TLS isolates threads).
         self.assertIsNone(_get_approval_callback())
 
+    def test_subagent_secret_setup_auto_skips(self):
+        from tools.delegate_tool import _subagent_secret_auto_skip
+
+        result = _subagent_secret_auto_skip(
+            "MSGRAPH_CLIENT_ID",
+            "Enter value for MSGRAPH_CLIENT_ID",
+            {"skill_name": "teams-meeting-pipeline"},
+        )
+
+        self.assertTrue(result["success"])
+        self.assertTrue(result["skipped"])
+        self.assertEqual(result["stored_as"], "MSGRAPH_CLIENT_ID")
+        self.assertEqual(result["reason"], "subagent_noninteractive")
+
+    def test_worker_initializer_installs_secret_callback_only_in_worker(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from tools.delegate_tool import (
+            _install_subagent_worker_callbacks,
+            _subagent_auto_deny,
+            _subagent_secret_auto_skip,
+        )
+        from tools.skills_tool import (
+            _get_secret_capture_callback,
+            set_secret_capture_callback,
+        )
+
+        def parent_secret_callback(var_name, prompt, metadata=None):
+            return {"success": True, "stored_as": var_name, "skipped": False}
+
+        set_secret_capture_callback(parent_secret_callback)
+        try:
+            seen = []
+
+            def worker():
+                seen.append(_get_secret_capture_callback())
+
+            with ThreadPoolExecutor(
+                max_workers=1,
+                initializer=_install_subagent_worker_callbacks,
+                initargs=(_subagent_auto_deny, _subagent_secret_auto_skip),
+            ) as executor:
+                executor.submit(worker).result()
+
+            self.assertEqual(seen, [_subagent_secret_auto_skip])
+            self.assertIs(_get_secret_capture_callback(), parent_secret_callback)
+        finally:
+            set_secret_capture_callback(None)
+
 
 class TestFallbackModelInheritance(unittest.TestCase):
     """Subagents must inherit the parent's fallback provider chain."""
